@@ -202,6 +202,7 @@ dbt-edith [PROJECT]                       dbt project root, default the current 
          [--compiled DIR]                the compiled SQL --run-collin reads, default compiled/ beside the manifest
          [--against DIR]                 with --column, compare it with the same figure in the dbt project at DIR, by the source columns they share; reads DIR's target/manifest.json and collin's cache beside it
          [--with model.column]           with --against, the column of that project to compare with, instead of searching for the closest
+         [--table-suffix __ct]           with --against, read a source table ending in the suffix as the table without it, on both sides
          [--describe name[,name...]]     print a node's card as the Catalog shows it, or a macro's, and exit, without serving
          [--sql]                         --describe prints the node's own SQL file, or the macro's lines of its file, after its card
          [--columns]                     with --describe or --select, print only the columns: a line each for a selection

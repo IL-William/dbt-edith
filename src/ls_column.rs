@@ -85,6 +85,15 @@ pub struct Ask {
     /// `--with MODEL.COLUMN`: the column of the other project to compare
     /// with, where the search would otherwise pick one.
     pub with: Option<String>,
+    /// `--table-suffix`: a source table whose name ends in one of these is
+    /// read as the table without it, on both sides (0189). Each is `keys::norm`.
+    pub table_suffix: Vec<String>,
+}
+
+/// The suffixes of `--table-suffix`, comma-separated, as the warehouse compares
+/// a name; an empty one is left out, since every table ends in it.
+pub fn suffixes(list: &str) -> Vec<String> {
+    list.split(',').map(crate::keys::norm).filter(|s| !s.is_empty()).collect()
 }
 
 /// What `--run-collin` hands collin besides the manifest: the catalog and the
@@ -283,6 +292,7 @@ fn collin_ask() -> Ask {
         casts: false,
         against: None,
         with: None,
+        table_suffix: Vec::new(),
     }
 }
 
@@ -1347,6 +1357,7 @@ mod tests {
             casts: false,
             against: None,
             with: None,
+            table_suffix: Vec::new(),
         }
     }
 
