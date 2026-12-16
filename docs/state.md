@@ -3687,6 +3687,16 @@ of its own, and each panel updates the tour, its page under
       draws nothing in the YAML tray, where `YAML not checked` could say why.
     - Reports' YAML and warehouse section keeps its two-button source switch
       rather than the Catalog's menu.
+72. **What `--against`'s change-table fold left (0189).**
+    - `--table-suffix` is for the command line only: over MCP, `--against`
+      is still refused.
+    - A condition inside an aggregate (an `iff` inside a `sum`) is read only
+      through the fingerprints, as the `here/there in the value` mark; collin
+      does not parse it.
+    - The hint looks only for a tail that starts with `_`, or no tail, and
+      only among the other project's tables of the same schema.
+    - A `rules, near` pair is a reading aid, not proof that the two rules mean
+      the same: both texts are printed.
 
 Left by the pull requests of 2026-10-14, each a known limit written in
 its pull request, unranked:
