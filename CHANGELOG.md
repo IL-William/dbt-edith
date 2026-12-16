@@ -20,6 +20,13 @@ and bumps nothing.
 
 ## Unreleased
 
+## 2.31.2 - 2026-12-16
+
+- Build with serde_json 1.0.157, which fixes three advisories against the
+  version it replaced (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659), and move off two yanked releases: pin-project-lite
+  0.2.19 for 0.2.17, and serde 1.0.230 for 1.0.229.
+
 ## 2.31.1 - 2026-11-25
 
 - Catalog > Columns groups its tools: column lineage and YAML each in a tray, the
