@@ -1720,17 +1720,6 @@ impl Graph {
         self.nodes[node as usize].columns.iter().position(|c| c.name.to_lowercase() == wanted).map(|i| i as u32)
     }
 
-    /// The source tables by `Node::place`, for the nodes that are not disabled:
-    /// built when asked and not kept, so nothing can go stale. A table two
-    /// sources declare under one place lists both, lowest first.
-    pub fn sources_by_place(&self) -> HashMap<(String, String), Vec<u32>> {
-        let mut by_place: HashMap<(String, String), Vec<u32>> = HashMap::new();
-        for (i, n) in self.nodes.iter().enumerate().filter(|(_, n)| n.kind == Kind::Source && !n.disabled) {
-            by_place.entry(n.place()).or_default().push(i as u32);
-        }
-        by_place
-    }
-
     /// Folds a column-lineage cache into the graph.
     ///
     /// MUST run after `merge_catalog`. Both functions re-sort `Node.columns`,

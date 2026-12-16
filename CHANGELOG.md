@@ -20,6 +20,13 @@ and bumps nothing.
 
 ## Unreleased
 
+## 2.32.0 - 2026-12-16
+
+- Compare a column with another project's across a change table with
+  `--against --table-suffix __ct`, and read the card's rules in the order that
+  decides the value: filters on the value's tables first, near-identical rules
+  paired, and a filter the other side computes with marked (0189).
+
 ## 2.31.2 - 2026-12-16
 
 - Build with serde_json 1.0.157, which fixes three advisories against the

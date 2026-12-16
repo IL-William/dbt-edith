@@ -243,11 +243,11 @@ orders.amount  against path/to/legacy
     fct_orders.amount   shares 2 of 2   missing none   extra RAW.ORDERS.TAX
     fct_orders.gross   shares 1 of 2   missing RAW.PAYMENTS.AMOUNT   extra none
   rules, against fct_orders.amount
-  rules, both sides
+  rules, both sides   1, 1 on the value's tables
     WHERE on RAW.ORDERS.STATUS   here `status <> 'cancelled'`   there `o.status != 'cancelled'`
-  rules, here only
+  rules, here only   1, 1 on the value's tables
     QUALIFY on RAW.ORDERS.ID, RAW.ORDERS.UPDATED_AT   `row_number() over (partition by id order by updated_at desc) = 1`
-  rules, there only
+  rules, there only   1, 1 on the value's tables
     WHERE on RAW.ORDERS.DELETED   `deleted = 0`
   rules, here unplaced
     JOIN   `o.customer_id = c.id`
@@ -322,18 +322,75 @@ written without `--indirect`, says `no rules in the cache`, and nothing is
 compared then, since every rule of the other side would read as one that is not
 applied there; stderr says why, in the words `--rules` uses.
 
-A list is cut at twelve names, and each group of rules (`both sides`, `here
-only`, `there only`, `unplaced`) at twelve lines, `+N` counting the rest and a
+**The order of the rules.** Within a group the rules come in the order that puts
+what decides the value first ([0189](../decisions/0189-an-against-card-folds-change-tables-on-request-and-ranks-the-rules-that-decide-the-value.md)):
+row filters (`WHERE`, `HAVING`, `QUALIFY`) before `JOIN`, and any other clause
+after; then the rules that read a table one of the value sources of this column
+or of the match comes from; then the rules reading fewer source columns; then
+the clause and the columns. Each heading counts its rules and how many of them
+are on those tables (`rules, there only   14, 13 on the value's tables`), and
+JSON has `on_value_tables` on each rule, so the cut at twelve lines shows the
+filters on the figure's tables first.
+
+**Near rules.** One rule written two ways meets on no clause and source set:
+a WHERE one side writes on three columns and the other on two of them are both in
+an "only" group. `rules, near` pairs a rule here and a rule there when the
+clause is the same, one source set contains the other, and the smaller is at
+least half the larger; the line names the columns both read and the ones one side
+reads more:
+
+```
+  rules, near   1, 1 on the value's tables
+    WHERE on RAW.ORDERS.REGION, RAW.ORDERS.STATUS   here also RAW.ORDERS.FLAG   here `status = 'Y' and region = 'N' and flag = 1`   there `status = 'Y' and region = 'N'`
+```
+
+The pairs are taken fewest extra columns first, each rule once, and a paired rule
+leaves `here only` and `there only`. A pair is a reading aid, not proof that the
+two mean the same: both texts are printed. JSON has `near` with `clause`,
+`sources` (the columns both read), `here_also`, `there_also`, `here`, `there`
+and `on_value_tables`.
+
+**A filter the other side computes with.** A filter on one side only, or in a
+pair, ends in `here in the value COLUMN` (or `there in the value`) when a column
+it reads is a value source of the other side: one project filters on a flag where
+the other computes with it inside the figure (an `iff` inside a `sum`). A JOIN
+never carries it. JSON has `in_other_value` on a rule, and `here_in_other_value`
+and `there_in_other_value` on a pair, each left out when empty.
+
+**Change tables.** One project may read the change tables a replication tool
+writes, `RAW.ORDERS__CT` (Qlik Replicate's default suffix), where the other reads
+the base table `RAW.ORDERS`: no table is then shared. `--table-suffix __ct` reads
+a source table whose name ends in the suffix as the table without it, on both
+sides, several suffixes comma-separated, the first a name ends with being cut and
+a table named as the suffix keeping its name. The card then has a line for the
+tables cut, among those this column and the match read, and JSON has
+`folded: {here, there}` as `SCHEMA.TABLE` of the manifest:
+
+```
+  tables folded   here RAW.ORDERS__CT   there none
+```
+
+Nothing is folded unless asked, since a guess could merge two real tables.
+Without the flag, when a table this column reads is missing from the other
+project that has the same name with a tail starting with `_`, or without one,
+stderr says so and names the flag:
+
+```
+note: 2 tables this column reads are in the other project as the same name with __CT: --table-suffix __ct reads them as one
+```
+
+A list is cut at twelve names, and each group of rules (`both sides`, `near`,
+`here only`, `there only`, `unplaced`) at twelve lines, `+N` counting the rest and a
 note on stderr saying so; `--output json` has them all. `--output json` prints one object:
 `fingerprint` and, for each of the (up to twenty) `matches`, its own with
 `shares`, `of`, `union`, `hops`, `missing` and `extra`, `candidates_considered` (how
-many columns the walk reached), `tables`, and `rules`. `--output name` and
+many columns the walk reached), `tables`, `folded` and `rules`. `--output name` and
 `compact` print the same card.
 
 No source table is shared between the two projects: exit 0 and one line on
 stderr saying how many source tables each has. A column whose fingerprint has no
 source column, a seed alone, prints the card with `matches   none` and why.
-`--against` goes with `--column`, and `--with` with `--against`; `--up`,
+`--against` goes with `--column`, and `--with` and `--table-suffix` with `--against`; `--up`,
 `--down`, `--stop-at`, `--indirect`, `--rules`, `--casts`, `--column-tool` and
 `--run-collin` are refused beside it, the comparison walking every level,
 crossing the indirect edges and reading the rules itself. It is not offered
@@ -1092,7 +1149,7 @@ are safe to run unasked.
 | how many nodes sit in each layer upstream of a model | `dbt-edith . -s '+model' --exclude resource_type:test --count-by folder`; `--count-by source` for the sources that feed it |
 | what a column feeds | `dbt-edith . --column model.column --down all --output compact`; `--up all` for what feeds it, and how each column is computed |
 | what rules keep a column's rows | `dbt-edith . --column model.column --up all --rules`: the predicates of every model on the way, with the columns they read |
-| the same figure in another project, and what only one of them reads or applies | `dbt-edith . --column model.column --against DIR`, `--with model.column` to name the match; the command line only |
+| the same figure in another project, and what only one of them reads or applies | `dbt-edith . --column model.column --against DIR`, `--with model.column` to name the match, `--table-suffix __ct` when one reads change tables; the command line only |
 | which DAGs or jobs run a model, when the project names its jobs | the `jobs` line of `dbt-edith . --describe model` |
 | what a DAG or dbt Cloud job runs, and what each step waits for | `dbt-edith . --job name`, step by step |
 | the models no job runs, and the steps that select nothing | `dbt-edith . --job-coverage --output compact` |

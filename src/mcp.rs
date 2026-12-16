@@ -408,7 +408,7 @@ fn answer_capped(graphs: &mut Graphs, line: &str, stop: &AtomicBool, locate: imp
     let manifest_path = graphs.manifest_path().to_path_buf();
     let catalog = graphs.catalog().map(Path::to_path_buf);
     let (question, output) = match mcp_line::read(line, &root, Some(&manifest_path), catalog.as_deref()) {
-        Ok(mcp_line::Read::Ask { question, output }) => (question, output),
+        Ok(mcp_line::Read::Ask { question, output }) => (*question, output),
         Ok(mcp_line::Read::Help) => return Outcome { out: HELP.to_string(), err: String::new(), is_error: false },
         Err(refusal) => return Outcome { out: String::new(), err: refusal, is_error: true },
     };

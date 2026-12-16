@@ -123,6 +123,10 @@ struct Args {
     #[arg(long, value_name = "MODEL.COLUMN")]
     with: Option<String>,
 
+    /// With --against, read a source table whose name ends in SUFFIX as the table without it, on both sides: a CDC change table (`orders__ct`) beside its base table. Several, comma-separated; the first a name ends with is cut
+    #[arg(long, value_name = "SUFFIX[,SUFFIX...]")]
+    table_suffix: Option<String>,
+
     /// Levels --column walks upstream: a number, or all (default 0)
     #[arg(long, value_name = "N", value_parser = ls_column::levels, requires = "column")]
     up: Option<u32>,
@@ -201,7 +205,7 @@ struct Args {
         value_parser = clap::builder::TypedValueParser::map(clap::builder::OsStringValueParser::new(), PathBuf::from),
         conflicts_with_all = [
             "port", "column_lineage", "shell", "no_open", "no_update_check", "select", "exclude", "selector", "column", "up", "down",
-            "stop_at", "indirect", "rules", "casts", "column_tool", "describe", "sql", "compiled_sql", "columns", "overview", "job", "job_order", "job_coverage", "count_by", "depth", "output", "against", "with",
+            "stop_at", "indirect", "rules", "casts", "column_tool", "describe", "sql", "compiled_sql", "columns", "overview", "job", "job_order", "job_coverage", "count_by", "depth", "output", "against", "with", "table_suffix",
         ]
     )]
     site: Option<PathBuf>,
@@ -243,7 +247,7 @@ struct Args {
         long,
         conflicts_with_all = [
             "port", "column_lineage", "shell", "no_open", "no_update_check", "select", "exclude", "selector", "column", "up", "down",
-            "stop_at", "indirect", "rules", "casts", "column_tool", "run_collin", "compiled", "describe", "sql", "compiled_sql", "columns", "overview", "job", "job_order", "job_coverage", "count_by", "depth", "output", "skill", "against", "with", "site", "environment", "commit", "repo_url", "jobs_commit", "jobs_repo_url",
+            "stop_at", "indirect", "rules", "casts", "column_tool", "run_collin", "compiled", "describe", "sql", "compiled_sql", "columns", "overview", "job", "job_order", "job_coverage", "count_by", "depth", "output", "skill", "against", "with", "table_suffix", "site", "environment", "commit", "repo_url", "jobs_commit", "jobs_repo_url",
         ]
     )]
     mcp: bool,
@@ -257,7 +261,7 @@ struct Args {
         conflicts_with_all = [
             "project", "port", "manifest", "catalog", "column_lineage", "shell", "no_open", "no_update_check", "select", "exclude", "selector",
             "column", "up", "down", "stop_at", "indirect", "rules", "casts", "column_tool", "run_collin", "compiled", "describe", "sql", "compiled_sql", "columns", "overview", "job", "job_order",
-            "job_coverage", "count_by", "depth", "output", "mcp", "against", "with", "site", "environment", "commit", "repo_url", "jobs_commit", "jobs_repo_url",
+            "job_coverage", "count_by", "depth", "output", "mcp", "against", "with", "table_suffix", "site", "environment", "commit", "repo_url", "jobs_commit", "jobs_repo_url",
         ]
     )]
     skill: Option<skill::Kind>,
@@ -282,6 +286,7 @@ fn stray(args: &Args) -> Option<String> {
         (args.depth.is_some(), "--depth", "--overview or --count-by folder", args.overview || args.count_by == Some(ls::CountBy::Folder)),
         (args.against.is_some(), "--against", "--column", args.column.is_some()),
         (args.with.is_some(), "--with", "--against", args.against.is_some()),
+        (args.table_suffix.is_some(), "--table-suffix", "--against", args.against.is_some()),
         (args.environment.is_some(), "--environment", "--site", args.site.is_some()),
         (args.commit.is_some(), "--commit", "--site", args.site.is_some()),
         (args.repo_url.is_some(), "--repo-url", "--site", args.site.is_some()),
@@ -331,6 +336,13 @@ fn stray(args: &Args) -> Option<String> {
         Some(format!(
             "{flag} does not go with --against: the comparison walks every level, crosses the indirect edges and reads the rules itself"
         ))
+    });
+    // A list of nothing would fold nothing, and the hint would go on naming the flag.
+    let stray = stray.or_else(|| {
+        args.table_suffix
+            .as_deref()
+            .filter(|list| ls_column::suffixes(list).is_empty())
+            .map(|_| "--table-suffix names no suffix".to_string())
     });
     // Every folder is deeper than level 0, so a count to that depth would be
     // one row of nothing. The overview's 0 leaves its folders out on purpose.
@@ -448,6 +460,7 @@ fn question_of(args: &Args) -> Option<Question> {
             casts: args.casts,
             against: args.against.clone(),
             with: args.with.clone(),
+            table_suffix: args.table_suffix.as_deref().map(ls_column::suffixes).unwrap_or_default(),
             produce: args.run_collin.then(|| ls_column::Produce { catalog: args.catalog.clone(), compiled: args.compiled.clone() }),
         })
     })
@@ -833,6 +846,10 @@ mod tests {
             ("--against ../legacy", "--against goes with --column"),
             ("--overview --against ../legacy", "--against goes with --column"),
             ("--with fct_orders.amount", "--with goes with --against"),
+            ("--table-suffix __ct", "--table-suffix goes with --against"),
+            ("--column a.b --against ../legacy --table-suffix ,,", "--table-suffix names no suffix"),
+            ("--column a.b --against ../legacy --table-suffix ,", "--table-suffix names no suffix"),
+            ("--column a.b --table-suffix __ct", "--table-suffix goes with --against"),
             ("--column a.b --with fct_orders.amount", "--with goes with --against"),
             ("--column a.b --against ../legacy --up 1", "--up does not go with --against: the comparison walks every level, crosses the indirect edges and reads the rules itself"),
             ("--column a.b --against ../legacy --down all", "--down does not go with --against: the comparison walks every level, crosses the indirect edges and reads the rules itself"),
@@ -965,6 +982,7 @@ mod tests {
             ("--run-collin", "--mcp --run-collin"),
             ("--against", "--mcp --against ../legacy"),
             ("--with", "--mcp --with a.b"),
+            ("--table-suffix", "--mcp --table-suffix __ct"),
             ("--compiled", "--mcp --compiled sql"),
             ("--describe", "--mcp --describe orders"),
             ("--sql", "--mcp --sql"),
@@ -1031,6 +1049,7 @@ mod tests {
             "--skill --mcp",
             "--skill --against ../legacy",
             "--skill --with a.b",
+            "--skill --table-suffix __ct",
             "--mcp --skill",
             "--skill --site",
             "--skill --environment prod",
@@ -1112,6 +1131,7 @@ mod tests {
             "--column a.b --column-lineage c.json",
             "--column a.b --against ../legacy",
             "--column a.b --against ../legacy --with fct_orders.amount --output json",
+            "--column a.b --against ../legacy --table-suffix __ct,_del",
             "--column a.b --against ../legacy --column-lineage c.json",
             "--column-lineage c.json",
             "--overview",
@@ -1145,7 +1165,7 @@ mod tests {
             Some(Question::JobOrder) => "job-order".to_string(),
             Some(Question::JobCoverage) => "job-coverage".to_string(),
             Some(Question::Column(ask)) => format!(
-                "column {} {} {} {:?} produce={}{}{}{}{}",
+                "column {} {} {} {:?} produce={}{}{}{}{}{}",
                 ask.column,
                 ask.up,
                 ask.down,
@@ -1154,7 +1174,8 @@ mod tests {
                 if ask.rules { " rules" } else { "" },
                 if ask.casts { " casts" } else { "" },
                 ask.against.as_ref().map_or(String::new(), |p| format!(" against={}", p.display())),
-                ask.with.as_ref().map_or(String::new(), |w| format!(" with={w}"))
+                ask.with.as_ref().map_or(String::new(), |w| format!(" with={w}")),
+                if ask.table_suffix.is_empty() { String::new() } else { format!(" suffix={}", ask.table_suffix.join("|")) }
             ),
             None => "page".to_string(),
         };
@@ -1183,6 +1204,10 @@ mod tests {
         assert_eq!(
             text("--column orders.amount --against ../legacy --with fct_orders.amount"),
             "column orders.amount 0 0 [] produce=false against=../legacy with=fct_orders.amount"
+        );
+        assert_eq!(
+            text("--column orders.amount --against ../legacy --table-suffix __CT,_Del,,"),
+            "column orders.amount 0 0 [] produce=false against=../legacy suffix=__ct|_del"
         );
         assert_eq!(text("--site"), "site default");
         assert_eq!(text("--site docs_site"), "site docs_site");

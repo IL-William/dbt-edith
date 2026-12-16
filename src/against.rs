@@ -9,8 +9,11 @@
 //! walked once however many times a candidate or a rule asks for it. The
 //! search for the other project's column is a bounded walk downstream of the
 //! shared source columns over value edges, never a pass over every column of
-//! the other project, which can be very large. Nothing
-//! is served, written or run, and the other project is read as dbt left it.
+//! the other project, which can be very large. A source table's place is read
+//! through `Places`, never `Node::place` alone: with `--table-suffix` a table
+//! whose name ends in the suffix is the table without it on both sides, and a
+//! guess never does that (0189). Nothing is served, written or run, and the
+//! other project is read as dbt left it.
 
 use crate::graph::{is_row_role, said_cut, ColRef, Gap, Graph, Kind};
 use crate::keys::norm;
@@ -45,6 +48,64 @@ impl SourceCol {
 
     fn table_said(&self) -> String {
         ls::field(&format!("{}.{}", self.schema, self.table).to_uppercase())
+    }
+}
+
+/// Where one project's source tables are, by `(schema, table)`, with the
+/// suffixes of `--table-suffix` cut from the table names. Built once a side and
+/// read in place of `Node::place`, which other modes use as it is (0189).
+pub struct Places {
+    /// Each source node's place, cut; `None` for a node that is no source.
+    by_node: Vec<Option<(String, String)>>,
+    /// The enabled source nodes of each place, in node order.
+    by_place: HashMap<(String, String), Vec<u32>>,
+    /// The place the manifest has for each enabled source node that was cut.
+    folded: BTreeMap<u32, (String, String)>,
+}
+
+/// `table` without the first of `suffixes` it ends with, unless that leaves
+/// nothing: a table named as the suffix is a table.
+fn cut(table: &str, suffixes: &[String]) -> Option<String> {
+    suffixes.iter().find(|s| table.len() > s.len() && table.ends_with(s.as_str())).map(|s| table[..table.len() - s.len()].to_string())
+}
+
+impl Places {
+    pub fn new(graph: &Graph, suffixes: &[String]) -> Self {
+        let mut places = Places { by_node: vec![None; graph.nodes.len()], by_place: HashMap::new(), folded: BTreeMap::new() };
+        for (i, n) in graph.nodes.iter().enumerate().filter(|(_, n)| n.kind == Kind::Source) {
+            let own = n.place();
+            let place = cut(&own.1, suffixes).map_or_else(|| own.clone(), |table| (own.0.clone(), table));
+            // A disabled source declares no table anyone reads: it is in no place.
+            if !n.disabled {
+                places.by_place.entry(place.clone()).or_default().push(i as u32);
+                if place != own {
+                    places.folded.insert(i as u32, own);
+                }
+            }
+            places.by_node[i] = Some(place);
+        }
+        places
+    }
+
+    /// The place of a source node; a node that is none keeps the place it has.
+    fn of(&self, graph: &Graph, node: u32) -> (String, String) {
+        self.by_node[node as usize].clone().unwrap_or_else(|| graph.nodes[node as usize].place())
+    }
+
+    fn get(&self, place: &(String, String)) -> &[u32] {
+        self.by_place.get(place).map_or(&[], Vec::as_slice)
+    }
+
+    fn contains(&self, place: &(String, String)) -> bool {
+        self.by_place.contains_key(place)
+    }
+
+    /// The tables as the manifest names them that were cut, among the source
+    /// nodes a walk reached: a table declared both with and without the suffix
+    /// is listed only when the walk went through the one that was cut.
+    fn folded_among(&self, reached: &BTreeSet<u32>) -> Vec<(String, String)> {
+        let own: BTreeSet<&(String, String)> = reached.iter().filter_map(|n| self.folded.get(n)).collect();
+        own.into_iter().cloned().collect()
     }
 }
 
@@ -115,6 +176,9 @@ pub struct Fingerprint {
     pub models: BTreeSet<u32>,
     /// The source columns of `value`, as the graph holds them, for the depth.
     pub terminals: BTreeSet<ColRef>,
+    /// The source nodes the walk reached by a value or a row: the tables it
+    /// read, as the manifest declares them.
+    pub sources: BTreeSet<u32>,
     /// The fewest value edges from this column up to one of its source columns
     /// the other project reads: the measure a candidate's hops give downstream
     /// of them, so a column as deep as this one is the likelier twin. Set by
@@ -134,9 +198,9 @@ struct Reach {
 }
 
 /// The `SourceCol` of a column of a source node.
-fn source_col(graph: &Graph, c: ColRef) -> SourceCol {
+fn source_col(graph: &Graph, places: &Places, c: ColRef) -> SourceCol {
     let node = &graph.nodes[c.node as usize];
-    let (schema, table) = node.place();
+    let (schema, table) = places.of(graph, c.node);
     SourceCol { schema, table, column: norm(&node.columns[c.col as usize].name) }
 }
 
@@ -150,7 +214,7 @@ fn lost(g: &Gap) -> bool {
 /// edges crossed at every one. Each column carries the best it was reached by,
 /// and is walked again only when a better one arrives, so the work is a few
 /// visits a column and ends on a cycle.
-pub fn fingerprint(graph: &Graph, start: ColRef) -> Fingerprint {
+pub fn fingerprint(graph: &Graph, places: &Places, start: ColRef) -> Fingerprint {
     let mut fp = Fingerprint::default();
     let Some(cll) = graph.cll.as_ref() else { return fp };
     let mut seen: HashMap<ColRef, Reach> = HashMap::new();
@@ -196,14 +260,16 @@ pub fn fingerprint(graph: &Graph, start: ColRef) -> Fingerprint {
         if let Some(class) = reach.value.filter(|_| !valued || cll.outside(c) || cll.root(c).is_some()) {
             if node.kind == Kind::Source {
                 fp.terminals.insert(c);
-                let slot = fp.value.entry(source_col(graph, c)).or_insert(class);
+                fp.sources.insert(c.node);
+                let slot = fp.value.entry(source_col(graph, places, c)).or_insert(class);
                 *slot = (*slot).max(class);
             } else {
                 fp.not_shared.insert(c);
             }
         }
         if reach.row && !any && node.kind == Kind::Source {
-            rows.insert(source_col(graph, c));
+            fp.sources.insert(c.node);
+            rows.insert(source_col(graph, places, c));
         }
     }
     fp.rows = rows.into_iter().filter(|s| !fp.value.contains_key(s)).collect();
@@ -230,14 +296,14 @@ impl Fingerprint {
     /// search starts from, those whose table and column the other project
     /// has: a nearer source only this project reads would shorten it, and
     /// no candidate's hops start there.
-    fn with_depth(mut self, graph: &Graph, start: ColRef, there: &Graph, places: &HashMap<(String, String), Vec<u32>>) -> Self {
+    fn with_depth(mut self, graph: &Graph, here: &Places, start: ColRef, there: &Graph, places: &Places) -> Self {
         let shared: HashSet<ColRef> = self
             .terminals
             .iter()
             .copied()
             .filter(|&t| {
-                let s = source_col(graph, t);
-                places.get(&(s.schema.clone(), s.table.clone())).into_iter().flatten().any(|&n| there.col_slot(n, &s.column).is_some())
+                let s = source_col(graph, here, t);
+                places.get(&(s.schema.clone(), s.table.clone())).iter().any(|&n| there.col_slot(n, &s.column).is_some())
             })
             .collect();
         if let Some(cll) = graph.cll.as_ref() {
@@ -268,14 +334,15 @@ fn depth_of(cll: &crate::graph::ColLineage, start: ColRef, terminals: &HashSet<C
 /// The fingerprints of one project, each walked once per call.
 pub struct Prints<'a> {
     graph: &'a Graph,
+    places: &'a Places,
     memo: HashMap<ColRef, Rc<Fingerprint>>,
     /// How many walks were made, for the test that pins the memo.
     pub walks: usize,
 }
 
 impl<'a> Prints<'a> {
-    pub fn new(graph: &'a Graph) -> Self {
-        Prints { graph, memo: HashMap::new(), walks: 0 }
+    pub fn new(graph: &'a Graph, places: &'a Places) -> Self {
+        Prints { graph, places, memo: HashMap::new(), walks: 0 }
     }
 
     pub fn get(&mut self, c: ColRef) -> Rc<Fingerprint> {
@@ -283,7 +350,7 @@ impl<'a> Prints<'a> {
             return f.clone();
         }
         self.walks += 1;
-        let f = Rc::new(fingerprint(self.graph, c));
+        let f = Rc::new(fingerprint(self.graph, self.places, c));
         self.memo.insert(c, f.clone());
         f
     }
@@ -297,6 +364,7 @@ impl<'a> Prints<'a> {
 /// the value edges above them, not of a walk a column (0146).
 pub struct ValueSources<'a> {
     graph: &'a Graph,
+    places: &'a Places,
     memo: HashMap<ColRef, Rc<Vec<ColRef>>>,
     /// How many resolutions walked, for the test that pins the memo.
     pub walks: usize,
@@ -312,8 +380,8 @@ struct Met {
 }
 
 impl<'a> ValueSources<'a> {
-    pub fn new(graph: &'a Graph) -> Self {
-        ValueSources { graph, memo: HashMap::new(), walks: 0 }
+    pub fn new(graph: &'a Graph, places: &'a Places) -> Self {
+        ValueSources { graph, places, memo: HashMap::new(), walks: 0 }
     }
 
     /// The columns of a source node that `c` is built from, sorted. A column
@@ -431,7 +499,7 @@ pub struct Candidate {
 /// the name because a column built straight from the sources is likelier the
 /// match than the aggregates downstream of it, which an alphabet would put
 /// first. A row edge fans out to every column of a model, so it is not walked.
-pub fn candidates(here: &Fingerprint, there: &Graph, places: &HashMap<(String, String), Vec<u32>>) -> (Vec<Candidate>, usize) {
+pub fn candidates(here: &Fingerprint, there: &Graph, places: &Places) -> (Vec<Candidate>, usize) {
     let Some(cll) = there.cll.as_ref() else { return (Vec::new(), 0) };
     // One walk a shared source column, from every column of the other project
     // that reads it: two declarations of one table are one source, and a
@@ -439,7 +507,7 @@ pub fn candidates(here: &Fingerprint, there: &Graph, places: &HashMap<(String, S
     let mut groups: Vec<Vec<ColRef>> = Vec::new();
     for s in here.value.keys() {
         let mut starts: Vec<ColRef> = Vec::new();
-        for &n in places.get(&(s.schema.clone(), s.table.clone())).into_iter().flatten() {
+        for &n in places.get(&(s.schema.clone(), s.table.clone())) {
             if let Some(col) = there.col_slot(n, &s.column) {
                 starts.push(ColRef { node: n, col });
             }
@@ -557,10 +625,10 @@ fn side_rules(values: &mut ValueSources<'_>, models: &BTreeSet<u32>) -> SideRule
                 let Some(&i) = graph.index.get(c.node.as_str()) else { continue };
                 let node = &graph.nodes[i as usize];
                 if node.kind == Kind::Source {
-                    let (schema, table) = node.place();
+                    let (schema, table) = values.places.of(graph, i);
                     sources.insert(SourceCol { schema, table, column: norm(&c.column) });
                 } else if let Some(col) = graph.col_slot(i, &c.column) {
-                    sources.extend(values.get(ColRef { node: i, col }).iter().map(|&s| source_col(graph, s)));
+                    sources.extend(values.get(ColRef { node: i, col }).iter().map(|&s| source_col(graph, values.places, s)));
                 }
             }
             let clause = r.clause.trim().to_string();
@@ -593,6 +661,35 @@ struct RuleOut {
     sources: Vec<SourceCol>,
     here: Vec<TextOut>,
     there: Vec<TextOut>,
+    /// Whether it reads a table the value of this column or of the match is
+    /// built from: such a rule is listed before the others (0189).
+    on_value_tables: bool,
+    /// A filter on one side only: its source columns the other side reads as
+    /// value sources, so a flag it applies as a WHERE and the other computes
+    /// with shows on the line (0189).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    in_other_value: Vec<SourceCol>,
+}
+
+/// A rule here and a rule there on the same clause whose source columns nest:
+/// one side reads the columns of the other and more.
+#[derive(serde::Serialize)]
+struct NearOut {
+    clause: String,
+    /// The columns both read.
+    sources: Vec<SourceCol>,
+    /// What only the here rule reads; one of the two is empty.
+    here_also: Vec<SourceCol>,
+    there_also: Vec<SourceCol>,
+    here: Vec<TextOut>,
+    there: Vec<TextOut>,
+    on_value_tables: bool,
+    /// The columns of the here rule that the other project reads as value
+    /// sources, and those of the there rule that this project does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    here_in_other_value: Vec<SourceCol>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    there_in_other_value: Vec<SourceCol>,
 }
 
 #[derive(serde::Serialize)]
@@ -611,30 +708,159 @@ struct RulesOut {
     here_in_cache: bool,
     there_in_cache: bool,
     both: Vec<RuleOut>,
+    near: Vec<NearOut>,
     here_only: Vec<RuleOut>,
     there_only: Vec<RuleOut>,
     unplaced_here: Vec<UnplacedOut>,
     unplaced_there: Vec<UnplacedOut>,
 }
 
-fn rules_out(here: &SideRules, there: &SideRules) -> RulesOut {
+/// The clauses that keep or drop rows.
+fn is_filter(clause: &str) -> bool {
+    ["WHERE", "HAVING", "QUALIFY"].iter().any(|f| clause.eq_ignore_ascii_case(f))
+}
+
+/// The order of the clauses in a group: what decides which rows exist, then
+/// what joins, then the rest.
+fn clause_rank(clause: &str) -> u8 {
+    if is_filter(clause) {
+        0
+    } else if clause.eq_ignore_ascii_case("JOIN") {
+        1
+    } else {
+        2
+    }
+}
+
+/// A rule's key: its clause and the source columns it reads.
+type RuleKey = (String, BTreeSet<SourceCol>);
+
+/// The rules of both sides in the groups the card prints, each group in the
+/// order that puts what decides the value first (0189): filters before joins
+/// before the rest, then those reading a table the value of this column or of
+/// the match comes from, then the narrower, then the clause and the columns, as
+/// the groups were ordered before, so the same pair prints the same on every
+/// start (0055).
+fn rules_out(here: &SideRules, there: &SideRules, fp: &Fingerprint, best: &Fingerprint) -> RulesOut {
     let mut out = RulesOut::default();
-    let rule = |k: &(String, BTreeSet<SourceCol>), h: Vec<TextOut>, t: Vec<TextOut>| RuleOut {
-        clause: k.0.clone(),
-        sources: k.1.iter().cloned().collect(),
-        here: h,
-        there: t,
+    let tables: HashSet<(&str, &str)> = fp.value.keys().chain(best.value.keys()).map(|s| (s.schema.as_str(), s.table.as_str())).collect();
+    let on_tables = |sources: &BTreeSet<SourceCol>| sources.iter().any(|s| tables.contains(&(s.schema.as_str(), s.table.as_str())));
+    let listing = |k: &RuleKey| (clause_rank(&k.0), u8::from(!on_tables(&k.1)), k.1.len());
+    let columns = |sources: &BTreeSet<SourceCol>| sources.iter().cloned().collect::<Vec<_>>();
+    // The columns of a filter the other side reads as value sources.
+    let in_value = |k: &RuleKey, other: &BTreeMap<SourceCol, Class>| -> Vec<SourceCol> {
+        if is_filter(&k.0) {
+            k.1.iter().filter(|s| other.contains_key(*s)).cloned().collect()
+        } else {
+            Vec::new()
+        }
     };
+    let mut h_only: Vec<(&RuleKey, &BTreeSet<Text>)> = Vec::new();
+    let mut t_only: Vec<(&RuleKey, &BTreeSet<Text>)> = Vec::new();
+    let mut both: Vec<(&RuleKey, &BTreeSet<Text>, &BTreeSet<Text>)> = Vec::new();
     for (k, h) in &here.placed {
         match there.placed.get(k) {
-            Some(t) => out.both.push(rule(k, texts(h), texts(t))),
-            None => out.here_only.push(rule(k, texts(h), Vec::new())),
+            Some(t) => both.push((k, h, t)),
+            None => h_only.push((k, h)),
         }
     }
     for (k, t) in &there.placed {
         if !here.placed.contains_key(k) {
-            out.there_only.push(rule(k, Vec::new(), texts(t)));
+            t_only.push((k, t));
         }
+    }
+    // The maps are in key order and these sorts are stable, so a tie falls to
+    // the clause and the columns.
+    both.sort_by_cached_key(|(k, ..)| listing(k));
+    for (k, h, t) in both {
+        out.both.push(RuleOut {
+            clause: k.0.clone(),
+            sources: columns(&k.1),
+            here: texts(h),
+            there: texts(t),
+            on_value_tables: on_tables(&k.1),
+            in_other_value: Vec::new(),
+        });
+    }
+    h_only.sort_by_cached_key(|(k, _)| listing(k));
+    t_only.sort_by_cached_key(|(k, _)| listing(k));
+
+    // Pairs of a rule here and a rule there of one clause whose columns nest
+    // (the smaller set is inside the other) and the smaller is at least half
+    // the larger, taken the fewest extra columns first, each rule once. Found
+    // through an index of (clause, column) to the rules there: one pass over
+    // the columns of a rule here counts, for each rule there, how many it
+    // shares, and the sets nest when that is the size of the smaller. No set
+    // is compared as a whole, which on thousands of wide rules took seconds.
+    let mut by_column: HashMap<(&str, &SourceCol), Vec<usize>> = HashMap::new();
+    for (j, (k, _)) in t_only.iter().enumerate() {
+        for s in &k.1 {
+            by_column.entry((k.0.as_str(), s)).or_default().push(j);
+        }
+    }
+    let mut shared = vec![0usize; t_only.len()];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, (hk, _)) in h_only.iter().enumerate() {
+        for s in &hk.1 {
+            for &j in by_column.get(&(hk.0.as_str(), s)).into_iter().flatten() {
+                if shared[j] == 0 {
+                    touched.push(j);
+                }
+                shared[j] += 1;
+            }
+        }
+        for j in touched.drain(..) {
+            let (own, other) = (hk.1.len(), t_only[j].0 .1.len());
+            let (small, large) = (own.min(other), own.max(other));
+            if shared[j] == small && small * 2 >= large {
+                pairs.push((large - small, i, j));
+            }
+            shared[j] = 0;
+        }
+    }
+    // The tuple is unique, so the order is the same on every start.
+    pairs.sort_unstable();
+    let (mut used_h, mut used_t) = (vec![false; h_only.len()], vec![false; t_only.len()]);
+    for (_, i, j) in pairs {
+        if used_h[i] || used_t[j] {
+            continue;
+        }
+        (used_h[i], used_t[j]) = (true, true);
+        let ((hk, h), (tk, t)) = (h_only[i], t_only[j]);
+        let all: BTreeSet<SourceCol> = hk.1.union(&tk.1).cloned().collect();
+        out.near.push(NearOut {
+            clause: hk.0.clone(),
+            sources: columns(&hk.1.intersection(&tk.1).cloned().collect()),
+            here_also: hk.1.difference(&tk.1).cloned().collect(),
+            there_also: tk.1.difference(&hk.1).cloned().collect(),
+            here: texts(h),
+            there: texts(t),
+            on_value_tables: on_tables(&all),
+            here_in_other_value: in_value(hk, &best.value),
+            there_in_other_value: in_value(tk, &fp.value),
+        });
+    }
+    out.near.sort_by_cached_key(|n| (clause_rank(&n.clause), u8::from(!n.on_value_tables), n.here_also.len() + n.there_also.len()));
+    for (k, h) in h_only.iter().enumerate().filter(|(i, _)| !used_h[*i]).map(|(_, rule)| rule) {
+        out.here_only.push(RuleOut {
+            clause: k.0.clone(),
+            sources: columns(&k.1),
+            here: texts(h),
+            there: Vec::new(),
+            on_value_tables: on_tables(&k.1),
+            in_other_value: in_value(k, &best.value),
+        });
+    }
+    for (k, t) in t_only.iter().enumerate().filter(|(j, _)| !used_t[*j]).map(|(_, rule)| rule) {
+        out.there_only.push(RuleOut {
+            clause: k.0.clone(),
+            sources: columns(&k.1),
+            here: Vec::new(),
+            there: texts(t),
+            on_value_tables: on_tables(&k.1),
+            in_other_value: in_value(k, &fp.value),
+        });
     }
     let unplaced = |side: &SideRules| side.unplaced.iter().map(|(c, t)| UnplacedOut { clause: c.clone(), texts: texts(t) }).collect();
     out.unplaced_here = unplaced(here);
@@ -695,11 +921,24 @@ struct Card {
     against: String,
     fingerprint: PrintOut,
     tables: Vec<TableOut>,
+    /// The tables `--table-suffix` read as the table without the suffix, of
+    /// those this column and the match read, as `SCHEMA.TABLE` of the manifest.
+    folded: FoldedOut,
     candidates_considered: usize,
     matches: Vec<MatchOut>,
     rules: Option<RulesOut>,
     #[serde(skip)]
     none_because: &'static str,
+    /// Whether `--table-suffix` was given: the card then says what it folded,
+    /// if only that it folded nothing.
+    #[serde(skip)]
+    suffixed: bool,
+}
+
+#[derive(serde::Serialize, Default)]
+struct FoldedOut {
+    here: Vec<String>,
+    there: Vec<String>,
 }
 
 /// `model.column` as the answer names it: the model as `ls::label` does, so a
@@ -720,14 +959,9 @@ fn print_out(graph: &Graph, shared: &HashSet<&str>, fp: &Fingerprint) -> PrintOu
 }
 
 /// The databases the two projects render for the tables a fingerprint reads.
-fn tables_of(
-    fp: &Fingerprint, here: &Graph, places_here: &HashMap<(String, String), Vec<u32>>, there: &Graph,
-    places_there: &HashMap<(String, String), Vec<u32>>,
-) -> Vec<TableOut> {
+fn tables_of(fp: &Fingerprint, here: &Graph, places_here: &Places, there: &Graph, places_there: &Places) -> Vec<TableOut> {
     let mut seen: BTreeSet<(String, String)> = fp.value.keys().chain(fp.rows.iter()).map(|s| (s.schema.clone(), s.table.clone())).collect();
-    let database = |g: &Graph, places: &HashMap<(String, String), Vec<u32>>, k: &(String, String)| {
-        places.get(k).and_then(|v| v.first()).map(|&i| g.nodes[i as usize].database.clone())
-    };
+    let database = |g: &Graph, places: &Places, k: &(String, String)| places.get(k).first().map(|&i| g.nodes[i as usize].database.clone());
     let mut out = Vec::new();
     while let Some(k) = seen.pop_first() {
         if let (Some(h), Some(t)) = (database(here, places_here, &k), database(there, places_there, &k)) {
@@ -735,6 +969,10 @@ fn tables_of(
         }
     }
     out
+}
+
+fn table_said(table: &(String, String)) -> String {
+    ls::field(&format!("{}.{}", table.0, table.1).to_uppercase())
 }
 
 /// A list of the text card: the names joined, `none` for an empty one, and the
@@ -791,6 +1029,13 @@ fn render(card: &Card, trimmed: &mut bool, rules_cut: &mut bool) -> Vec<String> 
     for ((here, there), tables) in databases {
         lines.push(format!("  databases   {}   here {}   there {}", listed(&tables, trimmed), ls::field(here), ls::field(there)));
     }
+    if card.suffixed {
+        lines.push(format!(
+            "  tables folded   here {}   there {}",
+            listed(&card.folded.here, trimmed),
+            listed(&card.folded.there, trimmed)
+        ));
+    }
     if card.matches.is_empty() {
         lines.push(format!("  matches   {}", card.none_because));
         return lines;
@@ -822,27 +1067,71 @@ fn render(card: &Card, trimmed: &mut bool, rules_cut: &mut bool) -> Vec<String> 
             lines.push(format!("    +{}", n - LISTED));
         }
     };
-    let grouped = [("both sides", &rules.both), ("here only", &rules.here_only), ("there only", &rules.there_only)];
-    if grouped.iter().all(|(_, g)| g.is_empty()) && rules.unplaced_here.is_empty() && rules.unplaced_there.is_empty() {
+    if rules.both.is_empty()
+        && rules.near.is_empty()
+        && rules.here_only.is_empty()
+        && rules.there_only.is_empty()
+        && rules.unplaced_here.is_empty()
+        && rules.unplaced_there.is_empty()
+    {
         lines.push("  rules   none on either path".to_string());
     } else {
         // The groups below are those of the models this column's walk and
         // that column's walk crossed: the card says whose.
         lines.push(format!("  rules, against {}", rules.against));
     }
-    for (heading, group) in grouped {
+    // A heading says how many rules the group holds and how many of them read
+    // a table the value is built from, which come first.
+    let heading = |name: &str, n: usize, on: usize| format!("  rules, {name}   {n}, {on} on the value's tables");
+    let said_in_value = |side: &str, columns: &[SourceCol], trimmed: &mut bool| {
+        if columns.is_empty() {
+            String::new()
+        } else {
+            format!("   {side} in the value {}", said_list(columns, trimmed))
+        }
+    };
+    if !rules.both.is_empty() {
+        lines.push(heading("both sides", rules.both.len(), rules.both.iter().filter(|r| r.on_value_tables).count()));
+        for r in rules.both.iter().take(LISTED) {
+            let on = said_list(&r.sources, trimmed);
+            lines.push(format!("    {} on {on}   here {}   there {}", ls::field(&r.clause), quoted(&r.here), quoted(&r.there)));
+        }
+        more(rules.both.len(), &mut lines, rules_cut);
+    }
+    if !rules.near.is_empty() {
+        lines.push(heading("near", rules.near.len(), rules.near.iter().filter(|r| r.on_value_tables).count()));
+        for r in rules.near.iter().take(LISTED) {
+            let on = said_list(&r.sources, trimmed);
+            let also = if r.here_also.is_empty() {
+                format!("there also {}", said_list(&r.there_also, trimmed))
+            } else {
+                format!("here also {}", said_list(&r.here_also, trimmed))
+            };
+            // The there rule's columns are in the value of here, and the other way round.
+            let marks = format!(
+                "{}{}",
+                said_in_value("here", &r.there_in_other_value, trimmed),
+                said_in_value("there", &r.here_in_other_value, trimmed)
+            );
+            lines.push(format!(
+                "    {} on {on}   {also}   here {}   there {}{marks}",
+                ls::field(&r.clause),
+                quoted(&r.here),
+                quoted(&r.there)
+            ));
+        }
+        more(rules.near.len(), &mut lines, rules_cut);
+    }
+    // A rule on one side only: the side whose value reads its columns is the other.
+    for (name, group, other) in [("here only", &rules.here_only, "there"), ("there only", &rules.there_only, "here")] {
         if group.is_empty() {
             continue;
         }
-        lines.push(format!("  rules, {heading}"));
+        lines.push(heading(name, group.len(), group.iter().filter(|r| r.on_value_tables).count()));
         for r in group.iter().take(LISTED) {
             let on = said_list(&r.sources, trimmed);
-            let both = !r.here.is_empty() && !r.there.is_empty();
-            lines.push(if both {
-                format!("    {} on {on}   here {}   there {}", ls::field(&r.clause), quoted(&r.here), quoted(&r.there))
-            } else {
-                format!("    {} on {on}   {}", ls::field(&r.clause), quoted(if r.here.is_empty() { &r.there } else { &r.here }))
-            });
+            let text = quoted(if r.here.is_empty() { &r.there } else { &r.here });
+            lines.push(format!("    {} on {on}   {text}{}", ls::field(&r.clause), said_in_value(other, &r.in_other_value, trimmed)));
         }
         more(group.len(), &mut lines, rules_cut);
     }
@@ -857,6 +1146,63 @@ fn render(card: &Card, trimmed: &mut bool, rules_cut: &mut bool) -> Vec<String> 
         more(group.len(), &mut lines, rules_cut);
     }
     lines
+}
+
+/// The note for a pair that reads one table under two names: a table this
+/// column reads that the other project lacks, while the other has the same
+/// name plus a tail starting with `_`, or the name without such a tail. The tail
+/// most tables share (the first alphabetically on a tie) is named as the flag
+/// that reads them as one. Only a hint: folding is never a guess (0189).
+fn suffix_hint(fp: &Fingerprint, there: &Places) -> Option<String> {
+    let mut by_schema: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (schema, table) in there.by_place.keys() {
+        by_schema.entry(schema).or_default().push(table);
+    }
+    let read: BTreeSet<(&str, &str)> = fp.value.keys().map(|s| (s.schema.as_str(), s.table.as_str())).collect();
+    // By tail: the tables it would align, and whether the other project has it
+    // on the name or lacks it.
+    let mut tails: BTreeMap<&str, (BTreeSet<(&str, &str)>, bool, bool)> = BTreeMap::new();
+    for &(schema, table) in &read {
+        if there.contains(&(schema.to_string(), table.to_string())) {
+            continue;
+        }
+        for other in by_schema.get(schema).into_iter().flatten() {
+            let (tail, with) = match (other.strip_prefix(table), table.strip_prefix(other)) {
+                (Some(tail), _) => (tail, true),
+                (None, Some(tail)) => (tail, false),
+                (None, None) => continue,
+            };
+            if tail.len() > 1 && tail.starts_with('_') {
+                let slot = tails.entry(tail).or_default();
+                slot.0.insert((schema, table));
+                if with {
+                    slot.1 = true;
+                } else {
+                    slot.2 = true;
+                }
+            }
+        }
+    }
+    // Most tables first, then the alphabet: the map is in tail order and the
+    // later of two equal counts does not replace the earlier.
+    let mut best: Option<(&str, &(BTreeSet<(&str, &str)>, bool, bool))> = None;
+    for (tail, found) in &tails {
+        if best.is_none_or(|(_, b)| found.0.len() > b.0.len()) {
+            best = Some((tail, found));
+        }
+    }
+    let (tail, (tables, with, without)) = best?;
+    let direction = match (with, without) {
+        (true, true) => "with or without",
+        (true, false) => "with",
+        _ => "without",
+    };
+    let n = tables.len();
+    let (count, verb) = if n == 1 { ("1 table".to_string(), "is") } else { (format!("{n} tables"), "are") };
+    Some(format!(
+        "note: {count} this column reads {verb} in the other project as the same name {direction} {}: --table-suffix {tail} reads them as one",
+        tail.to_uppercase()
+    ))
 }
 
 /// Compares the column `ask` names in `here` with the other project `there`,
@@ -879,14 +1225,20 @@ pub(crate) fn respond(
             return Ok(REFUSED);
         }
     };
-    let places_here = here.sources_by_place();
-    let places_there = there.sources_by_place();
-    if !places_here.keys().any(|k| places_there.contains_key(k)) {
+    let (places_here, places_there) = (Places::new(here, &ask.table_suffix), Places::new(there, &ask.table_suffix));
+    let (mut prints_here, mut prints_there) = (Prints::new(here, &places_here), Prints::new(there, &places_there));
+    let own = prints_here.get(focus);
+    if ask.table_suffix.is_empty() {
+        if let Some(hint) = suffix_hint(&own, &places_there) {
+            writeln!(err, "{hint}")?;
+        }
+    }
+    if !places_here.by_place.keys().any(|k| places_there.contains(k)) {
         writeln!(
             err,
             "no shared source table: this project has {}, the other {}, and no table is in both",
-            tables_word(places_here.len()),
-            tables_word(places_there.len())
+            tables_word(places_here.by_place.len()),
+            tables_word(places_there.by_place.len())
         )?;
         // A script that parses the JSON never meets an empty stdout.
         if output != Output::Json {
@@ -894,8 +1246,7 @@ pub(crate) fn respond(
         }
     }
 
-    let (mut prints_here, mut prints_there) = (Prints::new(here), Prints::new(there));
-    let fp = Rc::new((*prints_here.get(focus)).clone().with_depth(here, focus, there, &places_there));
+    let fp = Rc::new((*own).clone().with_depth(here, &places_here, focus, there, &places_there));
     let (picked, considered): (Vec<(ColRef, Option<(u32, u32)>)>, usize) = match with {
         Some(at) => (vec![(at, None)], 1),
         None => {
@@ -935,11 +1286,14 @@ pub(crate) fn respond(
         // Both sides are read only when both can be: one without rules would
         // turn every rule of the other into one that is not applied there.
         let (side, other) = if h_in && t_in {
-            (side_rules(&mut ValueSources::new(here), &fp.models), side_rules(&mut ValueSources::new(there), &best.print.models))
+            (
+                side_rules(&mut ValueSources::new(here, &places_here), &fp.models),
+                side_rules(&mut ValueSources::new(there, &places_there), &best.print.models),
+            )
         } else {
             (SideRules::default(), SideRules::default())
         };
-        let mut r = rules_out(&side, &other);
+        let mut r = rules_out(&side, &other, &fp, &best.print);
         r.against = name_of(there, &shared_there, best.at);
         r.here_in_cache = h_in;
         r.there_in_cache = t_in;
@@ -948,7 +1302,7 @@ pub(crate) fn respond(
 
     let because = if fp.value.is_empty() {
         "none: it reads no source column"
-    } else if !fp.value.keys().any(|s| places_there.contains_key(&(s.schema.clone(), s.table.clone()))) {
+    } else if !fp.value.keys().any(|s| places_there.contains(&(s.schema.clone(), s.table.clone()))) {
         "none: no source table it reads is in the other project"
     } else {
         "none: no column of the other project is built from those sources"
@@ -958,6 +1312,13 @@ pub(crate) fn respond(
         against: ls::field(&ask.against.as_ref().map_or_else(|| "the other project".to_string(), |p| p.display().to_string())),
         fingerprint: print_out(here, &shared_here, &fp),
         tables: tables_of(&fp, here, &places_here, there, &places_there),
+        folded: FoldedOut {
+            here: places_here.folded_among(&fp.sources).iter().map(table_said).collect(),
+            there: compared
+                .first()
+                .map(|best| places_there.folded_among(&best.print.sources).iter().map(table_said).collect())
+                .unwrap_or_default(),
+        },
         candidates_considered: considered,
         matches: compared
             .iter()
@@ -979,6 +1340,7 @@ pub(crate) fn respond(
             .collect(),
         rules,
         none_because: because,
+        suffixed: !ask.table_suffix.is_empty(),
     };
     if output == Output::Json {
         serde_json::to_writer_pretty(&mut *out, &card)?;
@@ -1076,6 +1438,16 @@ mod tests {
         g
     }
 
+    /// The places of a project read as they are, no suffix cut.
+    fn places(g: &Graph) -> Places {
+        Places::new(g, &[])
+    }
+
+    /// `fingerprint` with the places read as they are.
+    fn fingerprint(g: &Graph, c: ColRef) -> Fingerprint {
+        super::fingerprint(g, &places(g), c)
+    }
+
     fn names(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|s| s.to_string()).collect()
     }
@@ -1158,6 +1530,7 @@ mod tests {
             casts: false,
             against: Some(PathBuf::from("../legacy")),
             with: None,
+            table_suffix: Vec::new(),
         }
     }
 
@@ -1192,11 +1565,11 @@ mod tests {
              \x20   fct_orders.amount   shares 2 of 2   missing none   extra RAW.ORDERS.TAX\n\
              \x20   fct_orders.gross   shares 1 of 2   missing RAW.PAYMENTS.AMOUNT   extra none\n\
              \x20 rules, against fct_orders.amount\n\
-             \x20 rules, both sides\n\
+             \x20 rules, both sides   1, 1 on the value's tables\n\
              \x20   WHERE on RAW.ORDERS.STATUS   here `status <> 'cancelled'`   there `o.status != 'cancelled'`\n\
-             \x20 rules, here only\n\
+             \x20 rules, here only   1, 1 on the value's tables\n\
              \x20   QUALIFY on RAW.ORDERS.ID, RAW.ORDERS.UPDATED_AT   `row_number() over (partition by id order by updated_at desc) = 1`\n\
-             \x20 rules, there only\n\
+             \x20 rules, there only   1, 1 on the value's tables\n\
              \x20   WHERE on RAW.ORDERS.DELETED   `deleted = 0`\n\
              \x20 rules, here unplaced\n\
              \x20   JOIN   `o.customer_id = c.id`\n"
@@ -1344,7 +1717,7 @@ mod tests {
         );
         let (out, _, _) = run(&h, &t, &ask("orders.amount"), Output::Name);
         assert!(
-            out.ends_with("  rules, both sides\n    HAVING on RAW.ORDERS.AMOUNT   here `sum(stg.amount) > 0 and many more terms (cut)`   there `sum(amount) > 0`\n"),
+            out.ends_with("  rules, both sides   1, 1 on the value's tables\n    HAVING on RAW.ORDERS.AMOUNT   here `sum(stg.amount) > 0 and many more terms (cut)`   there `sum(amount) > 0`\n"),
             "{out}"
         );
     }
@@ -1366,7 +1739,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let places = other.sources_by_place();
+        let places = places(&other);
         let (_, considered) = candidates(&fingerprint(&here(), at(&here(), "model.shop.orders", "amount")), &other, &places);
         assert_eq!(considered, 0);
     }
@@ -1443,7 +1816,8 @@ mod tests {
     #[test]
     fn a_fingerprint_is_walked_once_however_often_it_is_asked() {
         let g = here();
-        let mut prints = Prints::new(&g);
+        let at_rest = places(&g);
+        let mut prints = Prints::new(&g, &at_rest);
         let c = at(&g, "model.shop.orders", "amount");
         let (a, b) = (prints.get(c), prints.get(c));
         assert!(Rc::ptr_eq(&a, &b));
@@ -1460,7 +1834,8 @@ mod tests {
             ],
             Vec::new(),
         );
-        let mut values = ValueSources::new(&h);
+        let at_rest = places(&h);
+        let mut values = ValueSources::new(&h, &at_rest);
         let only: BTreeSet<u32> = [h.index["model.shop.orders"]].into_iter().collect();
         let rules = side_rules(&mut values, &only);
         assert_eq!(rules.placed.len(), 2);
@@ -1473,13 +1848,14 @@ mod tests {
     #[test]
     fn the_memoised_value_sources_are_the_fingerprints_value_sources() {
         let mut g = here();
-        let mut values = ValueSources::new(&g);
+        let at_rest = places(&g);
+        let mut values = ValueSources::new(&g, &at_rest);
         let mut checked = 0;
         for (n, node) in g.nodes.iter().enumerate() {
             for col in 0..node.columns.len() {
                 let c = ColRef { node: n as u32, col: col as u32 };
                 let want: BTreeSet<SourceCol> = fingerprint(&g, c).value.keys().cloned().collect();
-                let got: BTreeSet<SourceCol> = values.get(c).iter().map(|&s| source_col(&g, s)).collect();
+                let got: BTreeSet<SourceCol> = values.get(c).iter().map(|&s| source_col(&g, &at_rest, s)).collect();
                 assert_eq!(got, want, "{}.{}", node.id, node.columns[col].name);
                 checked += 1;
             }
@@ -1504,16 +1880,17 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let mut values = ValueSources::new(&g);
+        let at_rest = places(&g);
+        let mut values = ValueSources::new(&g, &at_rest);
         for node in ["model.shop.c", "model.shop.b", "model.shop.a"] {
             let c = at(&g, node, "x");
             let want: BTreeSet<SourceCol> = fingerprint(&g, c).value.keys().cloned().collect();
-            let got: BTreeSet<SourceCol> = values.get(c).iter().map(|&s| source_col(&g, s)).collect();
+            let got: BTreeSet<SourceCol> = values.get(c).iter().map(|&s| source_col(&g, &at_rest, s)).collect();
             assert_eq!(got, want, "{node}");
             assert_eq!(got.len(), 2, "{node}: {got:?}");
         }
         // The filter's column is no value source.
-        assert!(!values.get(at(&g, "model.shop.c", "x")).iter().any(|&s| source_col(&g, s).column == "z"));
+        assert!(!values.get(at(&g, "model.shop.c", "x")).iter().any(|&s| source_col(&g, &at_rest, s).column == "z"));
     }
 
     /// The groups hold fifteen rules each, so twelve are printed and `+3` counts
@@ -1551,7 +1928,7 @@ mod tests {
         assert!(!err.contains("a group of rules"), "{err}");
         // Fifteen on one side only are cut the same way.
         let (out, _, _) = run(&h, &there(), &ask("orders.amount"), Output::Name);
-        assert!(out.contains("  rules, here only\n") && out.contains("\n    +3\n"), "{out}");
+        assert!(out.contains("  rules, here only   15, 15 on the value's tables\n") && out.contains("\n    +3\n"), "{out}");
     }
 
     /// A gap met only above a filter says nothing of the sources the value is
@@ -1607,7 +1984,7 @@ mod tests {
             Vec::new(),
         );
         let fp = fingerprint(&h, at(&h, "model.shop.orders", "amount"));
-        let (found, _) = candidates(&fp, &t, &t.sources_by_place());
+        let (found, _) = candidates(&fp, &t, &places(&t));
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].hits, found[0].hops), (1, 1));
     }
@@ -1670,7 +2047,7 @@ mod tests {
         let (out, _, _) = run(&h, &t, &ask("fct.amount"), Output::Name);
         assert!(out.contains("  matches\n    fct.amount "), "{out}");
         let focus = at(&h, "model.shop.fct", "amount");
-        let depth = fingerprint(&h, focus).with_depth(&h, focus, &t, &t.sources_by_place()).depth;
+        let depth = fingerprint(&h, focus).with_depth(&h, &places(&h), focus, &t, &places(&t)).depth;
         assert_eq!(depth, 3);
     }
 
@@ -1725,7 +2102,7 @@ mod tests {
         assert_eq!(code, ANSWERED);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["against", "candidates_considered", "column", "fingerprint", "matches", "rules", "tables"]);
+        assert_eq!(keys, ["against", "candidates_considered", "column", "fingerprint", "folded", "matches", "rules", "tables"]);
         assert_eq!(v["column"], "orders.amount");
         assert_eq!(v["against"], "../legacy");
         assert_eq!(
@@ -1757,6 +2134,12 @@ mod tests {
         assert_eq!(rules["both"][0]["here"], json!([{ "text": "status <> 'cancelled'", "cut": false }]));
         assert_eq!(rules["there_only"][0]["sources"], json!([{ "schema": "raw", "table": "orders", "column": "deleted" }]));
         assert_eq!(rules["unplaced_here"][0]["clause"], "JOIN");
+        // What reads the value's tables is marked, the near group is there and empty,
+        // and a filter nothing computes with carries no mark.
+        assert_eq!((&rules["both"][0]["on_value_tables"], &rules["there_only"][0]["on_value_tables"]), (&json!(true), &json!(true)));
+        assert_eq!(rules["near"], json!([]));
+        assert!(rules["there_only"][0].get("in_other_value").is_none());
+        assert_eq!(v["folded"], json!({ "here": [], "there": [] }));
         // `--with` leaves the search's count out.
         let a = Ask { with: Some("fct_orders.gross".into()), ..ask("orders.amount") };
         let v: serde_json::Value = serde_json::from_str(&run(&here(), &there(), &a, Output::Json).0).unwrap();
@@ -1893,6 +2276,478 @@ mod tests {
         assert_eq!(generated.not_shared, [at(&g, "model.shop.orders", "channel")].into_iter().collect());
     }
 
+    /// One side of a pair: `orders.amount` renamed from RAW.ORDERS.AMOUNT and
+    /// computed from the `value` columns beside it, with rules reading the
+    /// columns each lists.
+    fn sided(pkg: &str, src: &'static str, model: &str, value: &[&str], rules: &[(&str, &str, &[&str])]) -> Graph {
+        let id = format!("model.{pkg}.{model}");
+        let mut edges = vec![edge(src, "amount", &id, "amount", "rename")];
+        edges.extend(value.iter().map(|c| edge(src, c, &id, "amount", "transform")));
+        let rules = rules
+            .iter()
+            .map(|(clause, text, cols)| rule(&id, clause, text, false, &cols.iter().map(|c| (src, *c)).collect::<Vec<_>>()))
+            .collect();
+        project(&[Src(src, "raw", "orders", "RAW", "D")], &[id], &[], edges, rules, Vec::new())
+    }
+
+    fn json_of(here: &Graph, there: &Graph, a: &Ask) -> serde_json::Value {
+        serde_json::from_str(&run(here, there, a, Output::Json).0).unwrap()
+    }
+
+    fn suffixed(list: &[&str]) -> Ask {
+        Ask { table_suffix: list.iter().map(|s| s.to_string()).collect(), ..ask("orders.amount") }
+    }
+
+    /// This project reads the change table of Qlik Replicate, the other the
+    /// base table: nothing is shared until the suffix is named.
+    fn cdc_pair() -> (Graph, Graph) {
+        let h = project(
+            &[Src("source.shop.raw.orders_ct", "raw", "ORDERS__CT", "RAW", "DEV_DB")],
+            &names(&["model.shop.orders"]),
+            &[],
+            vec![edge("source.shop.raw.orders_ct", "amount", "model.shop.orders", "amount", "rename")],
+            Vec::new(),
+            Vec::new(),
+        );
+        (h, sided("legacy", LEGACY_ORDERS, "fct_orders", &[], &[]))
+    }
+
+    #[test]
+    fn a_change_table_is_no_match_until_the_suffix_is_named_and_stderr_names_it() {
+        let (h, t) = cdc_pair();
+        let (out, err, code) = run(&h, &t, &ask("orders.amount"), Output::Name);
+        assert_eq!(code, ANSWERED);
+        assert_eq!(out, "");
+        assert_eq!(
+            err,
+            "note: 1 table this column reads is in the other project as the same name without __CT: --table-suffix __ct reads them as one\n\
+             no shared source table: this project has 1 source table, the other 1 source table, and no table is in both\n"
+        );
+        let (out, err, _) = run(&h, &t, &suffixed(&["__ct"]), Output::Name);
+        assert!(!err.contains("--table-suffix"), "no hint once the suffix is named: {err}");
+        assert!(out.contains("  sources, value   RAW.ORDERS.AMOUNT copy\n"), "{out}");
+        assert!(out.contains("  tables folded   here RAW.ORDERS__CT   there none\n"), "{out}");
+        assert!(out.contains("    fct_orders.amount   shares 1 of 1   missing none   extra none\n"), "{out}");
+        let v = json_of(&h, &t, &suffixed(&["__ct"]));
+        assert_eq!(v["folded"], json!({ "here": ["RAW.ORDERS__CT"], "there": [] }));
+        // A flag that cuts nothing says so.
+        let (out, _, _) = run(&here(), &there(), &suffixed(&["__zz"]), Output::Name);
+        assert!(out.contains("  databases   RAW.ORDERS, RAW.PAYMENTS   here DEV_DB   there PROD_DB\n  tables folded   here none   there none\n  matches\n"), "{out}");
+        // Without the flag the card has no such line.
+        let (out, _, _) = run(&here(), &there(), &ask("orders.amount"), Output::Name);
+        assert!(!out.contains("tables folded"), "{out}");
+    }
+
+    #[test]
+    fn the_hint_reads_a_tail_the_other_way_round_and_names_the_commonest() {
+        // The other project is the one with the change table.
+        let t = project(
+            &[Src("source.legacy.raw.orders_ct", "raw", "ORDERS__CT", "raw", "D")],
+            &names(&["model.legacy.m"]),
+            &[],
+            vec![edge("source.legacy.raw.orders_ct", "amount", "model.legacy.m", "amount", "rename")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (_, err, _) = run(&sided("shop", ORDERS, "orders", &[], &[]), &t, &ask("orders.amount"), Output::Name);
+        assert!(
+            err.starts_with(
+                "note: 1 table this column reads is in the other project as the same name with __CT: --table-suffix __ct reads"
+            ),
+            "{err}"
+        );
+        // Two tables read with `__ct` and one with `_del`: the commoner.
+        let read = |ids: &[(&'static str, &'static str, &'static str)]| {
+            let srcs: Vec<Src> = ids.iter().map(|&(id, schema, table)| Src(id, "raw", table, schema, "D")).collect();
+            let edges = ids.iter().map(|(id, ..)| edge(id, "x", "model.shop.m", "x", "transform")).collect();
+            project(&srcs, &names(&["model.shop.m"]), &[], edges, Vec::new(), Vec::new())
+        };
+        let h = read(&[("source.shop.raw.a", "RAW", "A"), ("source.shop.raw.b", "RAW", "B"), ("source.shop.raw.c", "RAW", "C")]);
+        let t = read(&[
+            ("source.legacy.raw.a", "RAW", "A__CT"),
+            ("source.legacy.raw.b", "RAW", "B__CT"),
+            ("source.legacy.raw.c", "RAW", "C_DEL"),
+        ]);
+        let (_, err, _) = run(&h, &t, &ask("m.x"), Output::Name);
+        assert!(
+            err.starts_with(
+                "note: 2 tables this column reads are in the other project as the same name with __CT: --table-suffix __ct reads"
+            ),
+            "{err}"
+        );
+        // A table of another schema never aligns (A__CT is in OTHER), and a tail
+        // without a word (B_) or one not led by `_` (the shared C) is none.
+        let t =
+            read(&[("source.legacy.raw.a", "OTHER", "A__CT"), ("source.legacy.raw.b", "RAW", "B_"), ("source.legacy.raw.c", "RAW", "C")]);
+        let (_, err, _) = run(&h, &t, &ask("m.x"), Output::Name);
+        assert!(!err.contains("--table-suffix"), "{err}");
+    }
+
+    #[test]
+    fn a_table_is_cut_by_the_first_suffix_it_ends_with_and_one_named_as_the_suffix_is_not() {
+        let g = project(
+            &[
+                Src("source.shop.raw.a", "raw", "orders__ct", "RAW", "D"),
+                Src("source.shop.raw.b", "raw", "payments_del", "RAW", "D"),
+                Src("source.shop.raw.c", "raw", "__ct", "RAW", "D"),
+                Src("source.shop.raw.d", "raw", "orders", "RAW", "D"),
+            ],
+            &[],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let places = Places::new(&g, &["__ct".to_string(), "_del".to_string()]);
+        let mut keys: Vec<&(String, String)> = places.by_place.keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys.iter().map(|(s, t)| format!("{s}.{t}")).collect::<Vec<_>>(),
+            ["raw.__ct", "raw.orders", "raw.payments"],
+            "a table named as the suffix keeps its name"
+        );
+        // The table and its change table are one place, listed by node.
+        assert_eq!(places.get(&("raw".to_string(), "orders".to_string())), [g.index["source.shop.raw.a"], g.index["source.shop.raw.d"]]);
+        assert_eq!(places.folded.len(), 2);
+    }
+
+    /// The change table and the base table both declared in the other project,
+    /// and the change table in this one: folded on both sides, one source.
+    #[test]
+    fn folding_happens_on_both_sides_and_two_declarations_of_one_table_count_once() {
+        let t = project(
+            &[Src(LEGACY_ORDERS, "raw", "orders", "raw", "D"), Src("source.legacy.cdc.orders_ct", "cdc", "ORDERS__CT", "raw", "D")],
+            &names(&["model.legacy.m"]),
+            &[],
+            vec![
+                edge(LEGACY_ORDERS, "amount", "model.legacy.m", "amount", "rename"),
+                edge("source.legacy.cdc.orders_ct", "amount", "model.legacy.m", "amount", "rename"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (h, _) = cdc_pair();
+        let suffix = ["__ct".to_string()];
+        let (places_h, places_t) = (Places::new(&h, &suffix), Places::new(&t, &suffix));
+        let fp = super::fingerprint(&h, &places_h, at(&h, "model.shop.orders", "amount"));
+        assert_eq!(fp.value.keys().map(SourceCol::said).collect::<Vec<_>>(), ["RAW.ORDERS.AMOUNT"]);
+        let (found, _) = candidates(&fp, &t, &places_t);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].hits, found[0].hops), (1, 1));
+        let v = json_of(&h, &t, &suffixed(&["__ct"]));
+        assert_eq!(v["folded"], json!({ "here": ["RAW.ORDERS__CT"], "there": ["RAW.ORDERS__CT"] }));
+        assert_eq!(v["matches"][0]["name"], "m.amount");
+        // Rules read a folded table's column as the base table's.
+        let h = sided("shop", ORDERS, "orders", &[], &[("WHERE", "deleted = 0", &["deleted"])]);
+        let t = project(
+            &[Src("source.legacy.cdc.orders_ct", "cdc", "ORDERS__CT", "raw", "D")],
+            &names(&["model.legacy.m"]),
+            &[],
+            vec![edge("source.legacy.cdc.orders_ct", "amount", "model.legacy.m", "amount", "rename")],
+            vec![rule("model.legacy.m", "WHERE", "deleted = 0", false, &[("source.legacy.cdc.orders_ct", "deleted")])],
+            Vec::new(),
+        );
+        let v = json_of(&h, &t, &suffixed(&["__ct"]));
+        assert_eq!(v["rules"]["both"][0]["sources"], json!([{ "schema": "raw", "table": "orders", "column": "deleted" }]), "{v}");
+    }
+
+    #[test]
+    fn rules_list_filters_before_joins_and_what_reads_the_values_tables_first_and_the_cut_shows_them() {
+        // A rule here keeps the rules of both sides compared; it pairs with none there.
+        let h = sided("shop", ORDERS, "orders", &[], &[("JOIN", "z = 1", &["zz"])]);
+        // JOINs on the value's table, one WHERE on it, one WHERE elsewhere
+        // (another table), a wide WHERE on it and a JOIN elsewhere.
+        let id = LEGACY_ORDERS;
+        let mut rules = vec![
+            rule("model.legacy.fct", "JOIN", "a.k = b.k", false, &[(id, "k")]),
+            rule("model.legacy.fct", "WHERE", "r.region = 'x'", false, &[("source.legacy.raw.regions", "region")]),
+            rule("model.legacy.fct", "WHERE", "deleted = 0", false, &[(id, "deleted")]),
+            rule("model.legacy.fct", "WHERE", "a > 0 and b > 0", false, &[(id, "a"), (id, "b")]),
+            rule("model.legacy.fct", "JOIN", "r.id = o.id", false, &[("source.legacy.raw.regions", "id")]),
+            rule("model.legacy.fct", "LIMIT", "10", false, &[(id, "k")]),
+        ];
+        let t = project(
+            &[Src(id, "raw", "orders", "RAW", "D"), Src("source.legacy.raw.regions", "raw", "regions", "RAW", "D")],
+            &names(&["model.legacy.fct"]),
+            &[],
+            vec![edge(id, "amount", "model.legacy.fct", "amount", "rename")],
+            rules.clone(),
+            Vec::new(),
+        );
+        let v = json_of(&h, &t, &ask("orders.amount"));
+        let listed: Vec<String> = v["rules"]["there_only"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r["clause"].as_str().unwrap(), r["on_value_tables"]))
+            .collect();
+        assert_eq!(listed, ["WHERE true", "WHERE true", "WHERE false", "JOIN true", "JOIN false", "LIMIT true"]);
+        let widths: Vec<usize> =
+            v["rules"]["there_only"].as_array().unwrap().iter().take(2).map(|r| r["sources"].as_array().unwrap().len()).collect();
+        assert_eq!(widths, [1, 2], "the narrower rule first");
+        let (out, _, _) = run(&h, &t, &ask("orders.amount"), Output::Name);
+        assert!(out.contains("  rules, there only   6, 4 on the value's tables\n    WHERE on RAW.ORDERS.DELETED"), "{out}");
+
+        // Thirteen joins on the table and one WHERE on another: the cut at
+        // twelve shows the WHERE, which the clause alone would put last.
+        rules = (0..13).map(|i| rule("model.legacy.fct", "JOIN", &format!("j{i:02} = 1"), false, &[(id, &format!("j{i:02}"))])).collect();
+        rules.push(rule("model.legacy.fct", "WHERE", "r.region = 'x'", false, &[("source.legacy.raw.regions", "region")]));
+        let t = project(
+            &[Src(id, "raw", "orders", "RAW", "D"), Src("source.legacy.raw.regions", "raw", "regions", "RAW", "D")],
+            &names(&["model.legacy.fct"]),
+            &[],
+            vec![edge(id, "amount", "model.legacy.fct", "amount", "rename")],
+            rules,
+            Vec::new(),
+        );
+        let (out, err, _) = run(&h, &t, &ask("orders.amount"), Output::Name);
+        assert!(
+            out.contains("  rules, there only   14, 13 on the value's tables\n    WHERE on RAW.REGIONS.REGION   `r.region = 'x'`\n"),
+            "{out}"
+        );
+        assert!(out.contains("\n    +2\n") && err.contains("a group of rules is cut"), "{out}");
+    }
+
+    #[test]
+    fn a_rule_and_the_one_that_reads_more_of_the_same_columns_are_a_near_pair() {
+        let (a, b, c) = ("status", "region", "flag");
+        // Here the WHERE reads one column more than there: a pair, in neither only group.
+        let h = sided(
+            "shop",
+            ORDERS,
+            "orders",
+            &["status"],
+            &[("WHERE", "status = 'Y' and region = 'N' and flag = 1", &[a, b, c]), ("JOIN", "x = y", &[a, b])],
+        );
+        let t = sided(
+            "legacy",
+            LEGACY_ORDERS,
+            "fct_orders",
+            &["region"],
+            &[("WHERE", "region = 'N' and status = 'Y'", &[a, b]), ("WHERE", "k = 1", &[c])],
+        );
+        let v = json_of(&h, &t, &ask("orders.amount"));
+        let near = &v["rules"]["near"];
+        assert_eq!(near.as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(near[0]["clause"], "WHERE");
+        let said =
+            |x: &serde_json::Value| x.as_array().unwrap().iter().map(|s| s["column"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            (said(&near[0]["sources"]), said(&near[0]["here_also"]), said(&near[0]["there_also"])),
+            (vec!["region".to_string(), "status".to_string()], vec!["flag".to_string()], Vec::new())
+        );
+        assert_eq!(near[0]["here"][0]["text"], "status = 'Y' and region = 'N' and flag = 1");
+        assert_eq!(near[0]["there"][0]["text"], "region = 'N' and status = 'Y'");
+        // Each rule is in one group: the JOIN stays here only, the lone-column WHERE there only.
+        assert_eq!(v["rules"]["here_only"].as_array().unwrap().len(), 1);
+        assert_eq!(v["rules"]["here_only"][0]["clause"], "JOIN");
+        assert_eq!(v["rules"]["there_only"].as_array().unwrap().len(), 1);
+        // The mark: the here rule's `region` is in there's value, the there rule's `status` in here's.
+        assert_eq!(said(&near[0]["here_in_other_value"]), ["region"]);
+        assert_eq!(said(&near[0]["there_in_other_value"]), ["status"]);
+        let (out, _, _) = run(&h, &t, &ask("orders.amount"), Output::Name);
+        assert!(
+            out.contains(
+                "  rules, near   1, 1 on the value's tables\n    WHERE on RAW.ORDERS.REGION, RAW.ORDERS.STATUS   here also RAW.ORDERS.FLAG   \
+                 here `status = 'Y' and region = 'N' and flag = 1`   there `region = 'N' and status = 'Y'`   \
+                 here in the value RAW.ORDERS.STATUS   there in the value RAW.ORDERS.REGION\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_pair_needs_the_same_clause_a_set_inside_the_other_and_at_least_half_of_it() {
+        let cols = ["c0", "c1", "c2", "c3"];
+        // One column against four: below one half. Two against four: a pair.
+        let h = sided("shop", ORDERS, "orders", &[], &[("WHERE", "wide", &cols), ("HAVING", "h", &cols[..2])]);
+        let t = sided(
+            "legacy",
+            LEGACY_ORDERS,
+            "fct_orders",
+            &[],
+            &[("WHERE", "one", &cols[..1]), ("WHERE", "two", &cols[..2]), ("JOIN", "join", &cols)],
+        );
+        let v = json_of(&h, &t, &ask("orders.amount"));
+        let near = v["rules"]["near"].as_array().unwrap();
+        assert_eq!(near.len(), 1, "{v}");
+        assert_eq!((near[0]["here"][0]["text"].as_str(), near[0]["there"][0]["text"].as_str()), (Some("wide"), Some("two")));
+        // The one-column WHERE and the JOIN pair with nothing; the HAVING has no HAVING there.
+        let only =
+            |g: &str| v["rules"][g].as_array().unwrap().iter().map(|r| r["clause"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(only("here_only"), ["HAVING"]);
+        assert_eq!(only("there_only"), ["WHERE", "JOIN"]);
+        // Two rules here that nest in one there: the one with fewer extra columns is paired, once.
+        let h = sided("shop", ORDERS, "orders", &[], &[("WHERE", "wide", &cols), ("WHERE", "mid", &cols[..3])]);
+        let t = sided("legacy", LEGACY_ORDERS, "fct_orders", &[], &[("WHERE", "two", &cols[..2])]);
+        let v = json_of(&h, &t, &ask("orders.amount"));
+        assert_eq!(v["rules"]["near"].as_array().unwrap().len(), 1);
+        assert_eq!(v["rules"]["near"][0]["here"][0]["text"], "mid");
+        assert_eq!(v["rules"]["here_only"][0]["here"][0]["text"], "wide");
+    }
+
+    #[test]
+    fn a_filter_the_other_side_computes_with_says_so_and_a_join_never_does() {
+        let h = sided("shop", ORDERS, "orders", &["flag"], &[("JOIN", "o.flag = f.flag", &["flag"]), ("WHERE", "tax > 0", &["tax"])]);
+        let t = sided(
+            "legacy",
+            LEGACY_ORDERS,
+            "fct_orders",
+            &["tax"],
+            &[("WHERE", "flag = 'Y'", &["flag"]), ("JOIN", "a.tax = b.tax", &["tax"])],
+        );
+        let v = json_of(&h, &t, &ask("orders.amount"));
+        let marked = |g: &str| -> Vec<(String, usize)> {
+            v["rules"][g]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r["clause"].as_str().unwrap().to_string(), r.get("in_other_value").map_or(0, |m| m.as_array().unwrap().len())))
+                .collect()
+        };
+        assert_eq!(marked("there_only"), [("WHERE".to_string(), 1), ("JOIN".to_string(), 0)]);
+        assert_eq!(marked("here_only"), [("WHERE".to_string(), 1), ("JOIN".to_string(), 0)]);
+        assert!(v["rules"]["near"].as_array().unwrap().is_empty());
+        let (out, _, _) = run(&h, &t, &ask("orders.amount"), Output::Name);
+        assert!(out.contains("    WHERE on RAW.ORDERS.FLAG   `flag = 'Y'`   here in the value RAW.ORDERS.FLAG\n"), "{out}");
+        assert!(out.contains("    WHERE on RAW.ORDERS.TAX   `tax > 0`   there in the value RAW.ORDERS.TAX\n"), "{out}");
+        assert!(out.contains("    JOIN on RAW.ORDERS.FLAG   `o.flag = f.flag`\n"), "{out}");
+    }
+
+    #[test]
+    fn the_same_inputs_print_the_same_card_with_the_new_groups() {
+        let (c0, c1, c2, c3) = ("c0", "c1", "c2", "c3");
+        let (near_h, near_t) = (
+            sided("shop", ORDERS, "orders", &["c0"], &[("WHERE", "a", &[c0, c1, c2]), ("WHERE", "b", &[c0, c1, c3]), ("JOIN", "j", &[c0])]),
+            sided(
+                "legacy",
+                LEGACY_ORDERS,
+                "fct_orders",
+                &["c1"],
+                &[("WHERE", "x", &[c0, c1]), ("WHERE", "y", &[c1, c2]), ("JOIN", "k", &[c1])],
+            ),
+        );
+        let (cdc_h, cdc_t) = cdc_pair();
+        let cases: [(&Graph, &Graph, Ask); 4] = [
+            (&here(), &there(), ask("orders.amount")),
+            (&near_h, &near_t, ask("orders.amount")),
+            (&cdc_h, &cdc_t, ask("orders.amount")),
+            (&cdc_h, &cdc_t, suffixed(&["__ct"])),
+        ];
+        for (h, t, a) in cases {
+            for output in [Output::Json, Output::Name] {
+                let first = run(h, t, &a, output);
+                for _ in 0..5 {
+                    assert_eq!(run(h, t, &a, output), first);
+                }
+            }
+        }
+        // The near fixture does pair, and the cdc one does hint.
+        assert_eq!(json_of(&near_h, &near_t, &ask("orders.amount"))["rules"]["near"].as_array().unwrap().len(), 1);
+        assert!(run(&cdc_h, &cdc_t, &ask("orders.amount"), Output::Name).1.contains("--table-suffix __ct"));
+    }
+
+    type Rules = BTreeMap<BTreeSet<usize>, String>;
+
+    fn sorted<'a>(own: &'a Rules, other: &Rules) -> Vec<(&'a BTreeSet<usize>, &'a String)> {
+        let mut v: Vec<_> = own.iter().filter(|(k, _)| !other.contains_key(*k)).collect();
+        v.sort_by_key(|(k, _)| k.len());
+        v
+    }
+
+    /// Rules of one clause on columns c00..c09, by a fixed generator: the pairs
+    /// the index finds are the pairs of comparing every set with every other.
+    #[test]
+    fn the_near_pairs_are_those_of_comparing_every_here_rule_with_every_there_rule() {
+        let mut seed = 7u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut side = |tag: &str| -> BTreeMap<BTreeSet<usize>, String> {
+            let mut rules = BTreeMap::new();
+            while rules.len() < 40 {
+                let set: BTreeSet<usize> = (0..1 + next(6)).map(|_| next(10) as usize).collect();
+                let text = format!("{tag}{}", rules.len());
+                rules.entry(set).or_insert(text);
+            }
+            rules
+        };
+        let (hs, ts) = (side("h"), side("t"));
+        let column = |c: &usize| format!("c{c:02}");
+        let build = |pkg: &str, src: &'static str, model: &str, rules: &BTreeMap<BTreeSet<usize>, String>| {
+            let cols: Vec<(String, Vec<String>)> =
+                rules.iter().map(|(set, text)| (text.clone(), set.iter().map(column).collect())).collect();
+            let list: Vec<(&str, &str, Vec<&str>)> =
+                cols.iter().map(|(t, c)| ("WHERE", t.as_str(), c.iter().map(String::as_str).collect())).collect();
+            let list: Vec<(&str, &str, &[&str])> = list.iter().map(|(a, b, c)| (*a, *b, c.as_slice())).collect();
+            sided(pkg, src, model, &[], &list)
+        };
+        let (h, t) = (build("shop", ORDERS, "orders", &hs), build("legacy", LEGACY_ORDERS, "fct_orders", &ts));
+        // The reference: both-sides rules leave, the rest sort by width then
+        // columns as the groups do, pairs sort by extra columns then position.
+        let (hv, tv) = (sorted(&hs, &ts), sorted(&ts, &hs));
+        let mut pairs = Vec::new();
+        for (i, (hk, _)) in hv.iter().enumerate() {
+            for (j, (tk, _)) in tv.iter().enumerate() {
+                let (small, large) = (hk.len().min(tk.len()), hk.len().max(tk.len()));
+                if hk.is_subset(tk) | tk.is_subset(hk) && small * 2 >= large {
+                    pairs.push((large - small, i, j));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        let (mut used_h, mut used_t) = (HashSet::new(), HashSet::new());
+        let mut want: Vec<(String, String)> = Vec::new();
+        for (_, i, j) in pairs {
+            if used_h.contains(&i) || used_t.contains(&j) {
+                continue;
+            }
+            used_h.insert(i);
+            used_t.insert(j);
+            want.push((hv[i].1.clone(), tv[j].1.clone()));
+        }
+        assert!(want.len() > 3, "the generator makes pairs: {want:?}");
+        let v = json_of(&h, &t, &ask("orders.amount"));
+        let mut got: Vec<(String, String)> = v["rules"]["near"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["here"][0]["text"].as_str().unwrap().to_string(), n["there"][0]["text"].as_str().unwrap().to_string()))
+            .collect();
+        // The group is listed by the extra columns, the reference by the greedy order: same pairs.
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        // Paired rules left their groups, the rest stayed.
+        let only = |g: &str| v["rules"][g].as_array().unwrap().len();
+        assert_eq!((only("here_only"), only("there_only")), (hv.len() - want.len(), tv.len() - want.len()));
+    }
+
+    /// A table declared with and without the suffix, the walk reading only the
+    /// base one: the cut table is not listed.
+    #[test]
+    fn a_cut_table_the_walk_did_not_reach_is_not_listed() {
+        let both = |read: &str| {
+            project(
+                &[
+                    Src("source.shop.raw.orders", "raw", "ORDERS", "RAW", "D"),
+                    Src("source.shop.raw.orders_ct", "raw", "ORDERS__CT", "RAW", "D"),
+                ],
+                &names(&["model.shop.orders"]),
+                &[],
+                vec![edge(read, "amount", "model.shop.orders", "amount", "rename")],
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let t = sided("legacy", LEGACY_ORDERS, "fct_orders", &[], &[]);
+        let v = json_of(&both("source.shop.raw.orders"), &t, &suffixed(&["__ct"]));
+        assert_eq!(v["folded"], json!({ "here": [], "there": [] }));
+        let v = json_of(&both("source.shop.raw.orders_ct"), &t, &suffixed(&["__ct"]));
+        assert_eq!(v["folded"], json!({ "here": ["RAW.ORDERS__CT"], "there": [] }));
+    }
+
     /// A layered project of invented models, each built from three of the layer
     /// below by value, filter and join-key edges, with rules on every model.
     fn layered(pkg: &str, layers: usize, width: usize, cols: usize) -> Graph {
@@ -1955,7 +2810,8 @@ mod tests {
             let best = out.lines().skip_while(|l| *l != "  matches").nth(1).unwrap_or("none").trim().to_string();
             eprintln!("respond {top} {:?} code {code} lines {} bytes {} best {best}", t2.elapsed(), out.lines().count(), out.len());
         }
-        let mut values = ValueSources::new(&h);
+        let at_rest = places(&h);
+        let mut values = ValueSources::new(&h, &at_rest);
         let t3 = std::time::Instant::now();
         let _ = side_rules(&mut values, &fp.models);
         eprintln!("side_rules here {:?} walks {}", t3.elapsed(), values.walks);

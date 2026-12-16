@@ -62,7 +62,7 @@ const ALLOWED: [&str; 23] = [
 
 /// The flags that are refused on purpose, with why. `project` has a sentence
 /// of its own, since it names the server's root.
-const REFUSED: [(&str, &str); 19] = [
+const REFUSED: [(&str, &str); 20] = [
     ("project", ""),
     ("manifest", "named when the server starts, in its own arguments"),
     ("catalog", "named when the server starts, in its own arguments"),
@@ -70,6 +70,7 @@ const REFUSED: [(&str, &str); 19] = [
     ("compiled", "a path; the server reads the folder beside its manifest"),
     ("against", "a path; the server answers about the project it was started on, and the comparison with another is the command line's"),
     ("with", "a column of the project --against names, and the server takes no --against: the comparison with another project is the command line's"),
+    ("table_suffix", "a way to read the project --against names, and the server takes no --against: the comparison with another project is the command line's"),
     ("port", "not a question"),
     ("shell", "not a question"),
     ("no_open", "not a question"),
@@ -93,8 +94,9 @@ const SHELL: &str = "|;&<>`$";
 pub enum Read {
     /// The reference above.
     Help,
-    /// A question, with the shape its answer takes.
-    Ask { question: Question, output: Output },
+    /// A question, with the shape its answer takes. Boxed: `Ask` carries every
+    /// flag of a column question, and the help carries nothing.
+    Ask { question: Box<Question>, output: Output },
 }
 
 /// Reads one line into a question, or says why it is not one. `root`,
@@ -158,7 +160,7 @@ fn read_with(command: clap::Command, line: &str, root: &Path, manifest: Option<&
         return Err(refusal(sentence.replace("--column or --site", "--column")));
     }
     match question_of(&args) {
-        Some(question) => Ok(Read::Ask { question, output: args.output }),
+        Some(question) => Ok(Read::Ask { question: Box::new(question), output: args.output }),
         None => Err(refusal("ask one of --overview, --describe, -s, --selector, --job, --job-order, --job-coverage, --column".to_string())),
     }
 }
@@ -329,7 +331,7 @@ mod tests {
 
     fn asked(line: &str) -> (Question, Output) {
         match got(line) {
-            Ok(Read::Ask { question, output }) => (question, output),
+            Ok(Read::Ask { question, output }) => (*question, output),
             Ok(Read::Help) => panic!("{line:?} gave the help"),
             Err(why) => panic!("{line:?} was refused: {why}"),
         }
@@ -433,7 +435,10 @@ mod tests {
     #[test]
     fn the_catalog_collin_is_handed_is_the_servers_and_never_the_lines() {
         let q = match read("--column orders.amount --run-collin", root(), None, Some(Path::new("/work/c.json"))) {
-            Ok(Read::Ask { question: Question::Column(ask), .. }) => ask,
+            Ok(Read::Ask { question, .. }) => match *question {
+                Question::Column(ask) => ask,
+                _ => panic!("a column question"),
+            },
             _ => panic!("a column question"),
         };
         assert_eq!(q.produce.unwrap().catalog.as_deref(), Some(Path::new("/work/c.json")));
@@ -548,7 +553,7 @@ mod tests {
     /// One line per clap argument id that exercises it. A flag added to `Args`
     /// has no line here, and the test below fails until someone decides
     /// whether a line may carry it.
-    const SAMPLES: [(&str, &str); 42] = [
+    const SAMPLES: [(&str, &str); 43] = [
         ("project", "--overview /work/other"),
         ("port", "--overview --port 4321"),
         ("manifest", "--overview --manifest m.json"),
@@ -572,6 +577,7 @@ mod tests {
         ("compiled", "--column orders.amount --run-collin --compiled sql"),
         ("against", "--column orders.amount --against ../legacy"),
         ("with", "--column orders.amount --against ../legacy --with fct_orders.amount"),
+        ("table_suffix", "--column orders.amount --against ../legacy --table-suffix __ct"),
         ("describe", "--describe orders"),
         ("sql", "--describe orders --sql"),
         ("compiled_sql", "--describe orders --compiled-sql"),
