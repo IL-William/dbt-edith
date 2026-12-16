@@ -20,6 +20,8 @@ and bumps nothing.
 
 ## Unreleased
 
+## 2.32.0 - 2026-12-16
+
 - Compare a column with another project's across a change table with
   `--against --table-suffix __ct`, and read the card's rules in the order that
   decides the value: filters on the value's tables first, near-identical rules
